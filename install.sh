@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install osc52-tee and ossh into $PREFIX/bin (default: ~/.local/bin).
+# Install osc52-tee, ossh and ocimg into $PREFIX/bin (default: ~/.local/bin).
 #
 # The target directory is created if it does not exist.
 # See --add-to-path for updating your shell profile.
@@ -15,7 +15,7 @@ usage() {
     cat <<EOF
 usage: ./install.sh [--add-to-path]
 
-Installs osc52-tee and ossh into $BINDIR.
+Installs osc52-tee, ossh and ocimg into $BINDIR.
 The directory is created if it does not exist.
 
   --add-to-path   append $BINDIR to PATH in your shell profile
@@ -41,10 +41,12 @@ done
 install -d "$BINDIR"
 install -m 0755 bin/osc52-tee "$BINDIR/osc52-tee"
 install -m 0755 bin/ossh "$BINDIR/ossh"
+install -m 0755 bin/ocimg "$BINDIR/ocimg"
 
 echo "installed:"
 echo "  $BINDIR/osc52-tee"
 echo "  $BINDIR/ossh"
+echo "  $BINDIR/ocimg"
 
 in_path=0
 case ":$PATH:" in

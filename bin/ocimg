@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""ocimg -- paste a local clipboard image into a remote OpenCode TUI over SSH.
+
+OpenCode's TUI can attach an image when you paste a path to an image file that
+exists on the server (the same thing drag-and-drop does in a terminal).  This
+helper bridges the local clipboard to the remote side:
+
+  1. reads the image from the local clipboard (Wayland, X11 or macOS);
+  2. uploads it over SSH to ~/.cache/ocimg/ on the remote host;
+  3. puts the remote absolute path into the local clipboard as text.
+
+Paste that path into the remote OpenCode prompt with the terminal's paste key
+(Ctrl+Shift+V in GNOME Terminal/Konsole/xterm, Cmd+V in macOS terminals, ...).
+OpenCode recognises the path, reads the file and attaches the image.
+
+Examples:
+  ocimg srv                 # srv = ssh host or ~/.ssh/config alias
+  ocimg --from shot.png srv # upload a local file instead of the clipboard
+  ocimg --no-clipboard srv  # only upload and print the remote path
+
+Environment: OCIMG_HOST (default host), OCIMG_SSH (ssh binary, default ssh).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+MAX_BYTES = 20 * 1024 * 1024  # OpenCode's per-attachment limit
+MIME_EXT = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+}
+
+
+def detect_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def run(cmd: list[str], input: bytes | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def pick_mime(types: list[str]) -> str | None:
+    cleaned = [t.split(";", 1)[0].strip().lower() for t in types]
+    for mime in MIME_EXT:
+        if mime in cleaned:
+            return mime
+    return None
+
+
+def read_clipboard_image() -> bytes:
+    if sys.platform == "darwin":
+        pngpaste = shutil.which("pngpaste")
+        if not pngpaste:
+            raise RuntimeError("pngpaste not found; install it with: brew install pngpaste")
+        with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
+            result = run([pngpaste, tmp.name])
+            if result.returncode != 0:
+                raise RuntimeError("clipboard does not contain an image")
+            with open(tmp.name, "rb") as handle:
+                return handle.read()
+
+    wl_paste = shutil.which("wl-paste")
+    if os.environ.get("WAYLAND_DISPLAY") and wl_paste:
+        result = run([wl_paste, "--list-types"])
+        if result.returncode == 0:
+            types = result.stdout.decode("utf-8", "replace").splitlines()
+            mime = pick_mime(types)
+            if mime:
+                result = run([wl_paste, "--type", mime])
+                if result.returncode == 0 and result.stdout:
+                    return result.stdout
+        raise RuntimeError("clipboard does not contain a supported image (png/jpeg/gif/webp)")
+
+    xclip = shutil.which("xclip")
+    if os.environ.get("DISPLAY") and xclip:
+        result = run([xclip, "-selection", "clipboard", "-t", "TARGETS", "-o"])
+        if result.returncode == 0:
+            types = result.stdout.decode("utf-8", "replace").splitlines()
+            mime = pick_mime(types)
+            if mime:
+                result = run([xclip, "-selection", "clipboard", "-t", mime, "-o"])
+                if result.returncode == 0 and result.stdout:
+                    return result.stdout
+        raise RuntimeError("clipboard does not contain a supported image (png/jpeg/gif/webp)")
+
+    raise RuntimeError(
+        "no supported clipboard tool found (need wl-paste on Wayland, xclip on X11, "
+        "or pngpaste on macOS)"
+    )
+
+
+def copy_text(text: str) -> bool:
+    data = text.encode("utf-8")
+    if sys.platform == "darwin":
+        pbcopy = shutil.which("pbcopy")
+        return bool(pbcopy) and run([pbcopy], input=data).returncode == 0
+
+    if os.environ.get("WAYLAND_DISPLAY"):
+        wl_copy = shutil.which("wl-copy")
+        if wl_copy and run([wl_copy], input=data).returncode == 0:
+            return True
+
+    if os.environ.get("DISPLAY"):
+        xclip = shutil.which("xclip")
+        if xclip and run([xclip, "-selection", "clipboard", "-i"], input=data).returncode == 0:
+            return True
+
+    # Fall back to whatever is installed.
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard", "-i"], ["pbcopy"]):
+        if shutil.which(cmd[0]) and run(cmd, input=data).returncode == 0:
+            return True
+    return False
+
+
+def remote_script(name: str) -> str:
+    return (
+        "umask 077; "
+        'd="$HOME/.cache/ocimg"; '
+        'mkdir -p "$d" || exit 1; '
+        'find "$d" -maxdepth 1 -type f -name "clip-*" -mtime +7 '
+        "-exec rm -f {} + 2>/dev/null || true; "
+        f'f="$d/{name}"; '
+        'cat > "$f" || exit 1; '
+        'printf "OCIMG_PATH=%s\\n" "$f"'
+    )
+
+
+def upload(ssh_bin: str, host: str, name: str, data: bytes) -> str:
+    script = remote_script(name)
+    command = "sh -c " + shlex.quote(script)
+    result = subprocess.run(
+        [ssh_bin, "-T", host, command],
+        input=data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        message = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(message or f"ssh exited with status {result.returncode}")
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("OCIMG_PATH="):
+            return line.split("=", 1)[1].strip()
+    raise RuntimeError("remote host did not return an image path")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ocimg",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("host", nargs="?", default=os.environ.get("OCIMG_HOST"), help="ssh host or config alias")
+    parser.add_argument("--from", dest="from_file", metavar="FILE", help="upload a local file instead of the clipboard")
+    parser.add_argument(
+        "--no-clipboard",
+        action="store_true",
+        help="do not replace the local clipboard with the remote path",
+    )
+    parser.add_argument(
+        "--ssh",
+        default=os.environ.get("OCIMG_SSH", "ssh"),
+        metavar="BIN",
+        help="ssh binary (default: ssh)",
+    )
+    args = parser.parse_args(argv)
+
+    if not args.host:
+        parser.error("host is required (positional argument or OCIMG_HOST)")
+
+    try:
+        if args.from_file:
+            with open(args.from_file, "rb") as handle:
+                data = handle.read()
+        else:
+            data = read_clipboard_image()
+    except (OSError, RuntimeError) as exc:
+        print(f"ocimg: {exc}", file=sys.stderr)
+        return 1
+
+    if not data:
+        print("ocimg: clipboard is empty", file=sys.stderr)
+        return 1
+
+    mime = detect_mime(data)
+    if mime is None:
+        print("ocimg: not a supported image (need PNG, JPEG, GIF or WebP)", file=sys.stderr)
+        return 1
+    if len(data) > MAX_BYTES:
+        print(
+            f"ocimg: image is {len(data)} bytes; the limit is {MAX_BYTES} bytes",
+            file=sys.stderr,
+        )
+        return 1
+
+    name = f"clip-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.{MIME_EXT[mime]}"
+    try:
+        remote_path = upload(args.ssh, args.host, name, data)
+    except (OSError, RuntimeError) as exc:
+        print(f"ocimg: {exc}", file=sys.stderr)
+        return 1
+
+    print(remote_path)
+    if not args.no_clipboard:
+        if copy_text(remote_path):
+            print(
+                "image uploaded; the remote path is in your clipboard.\n"
+                "Paste it into OpenCode with the terminal paste key (e.g. Ctrl+Shift+V).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "image uploaded, but the local clipboard could not be updated.\n"
+                "Copy the printed path and paste it into OpenCode.",
+                file=sys.stderr,
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

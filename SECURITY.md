@@ -66,6 +66,15 @@ Clear the logs when you no longer need them:
 : > ~/.local/share/osc52-tee/clipboard.b64
 ```
 
+## Images (`ocimg`)
+
+`ocimg` sends an image from the local clipboard to the remote host over the SSH
+connection and stores it under `~/.cache/ocimg/` with mode `0600`. Files older
+than 7 days are removed on the next upload. The remote host (including its
+administrators) can read the uploaded image, just like any other file you copy
+there. The local clipboard is replaced with the remote path; the image itself
+is not written to the local disk by `ocimg`.
+
 ## Command execution
 
 `--copy-command` / `OSC52_TEE_COPY_COMMAND` is local configuration. It is parsed

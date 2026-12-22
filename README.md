@@ -17,6 +17,12 @@ all bytes, and mirrors every OSC 52 clipboard write to:
 The wrapped program never notices: no patching, no plugins, no server-side
 changes.
 
+The repository also ships `ocimg`, a companion helper for the opposite
+direction: it uploads an image from the local clipboard to the remote host and
+puts its path on the local clipboard, so a remote OpenCode TUI can attach the
+image when you paste that path. See
+[Pasting images from the local clipboard](#pasting-images-from-the-local-clipboard-opencode-tui).
+
 ```
 terminal  <--->  osc52-tee  <--->  ssh  <--->  remote TUI
                      |
@@ -49,8 +55,8 @@ cd osc52-tee
 ```
 
 `install.sh` creates the target directory if it does not exist (default
-`~/.local/bin`) and installs `osc52-tee` and `ossh` there. Override the prefix
-with `PREFIX=/usr/local ./install.sh`.
+`~/.local/bin`) and installs `osc52-tee`, `ossh` and `ocimg` there. Override the
+prefix with `PREFIX=/usr/local ./install.sh`.
 
 ### Add `~/.local/bin` to `PATH`
 
@@ -201,6 +207,44 @@ done
 - OpenCode's "Copied to clipboard" toast is optimistic; it cannot know whether
   the terminal honoured the sequence. The wrapper makes it true.
 
+## Pasting images from the local clipboard (OpenCode TUI)
+
+OSC 52 carries text only. For images, OpenCode's TUI has another built-in
+mechanism: if you paste the path of an image file that exists **on the server**,
+the TUI reads that file and attaches it to the prompt (the same path that
+drag-and-drop uses). `ocimg` bridges the local clipboard to that path:
+
+1. reads an image from the local clipboard (Wayland `wl-paste`, X11 `xclip`,
+   macOS `pngpaste`);
+2. uploads it over SSH to `~/.cache/ocimg/` on the remote host;
+3. replaces the local clipboard with the remote absolute path.
+
+Then paste the path into the remote OpenCode prompt using the terminal's own
+paste key (`Ctrl+Shift+V` in GNOME Terminal/Konsole/xterm, `Shift+Insert` in
+xterm, `Cmd+V` in macOS terminals). OpenCode shows `[Image 1]` and attaches the
+image. Use the terminal's paste shortcut rather than OpenCode's `Ctrl+V`: the
+latter reads the clipboard of the machine running the TUI, which is the remote
+host.
+
+```sh
+ocimg srv                 # srv = ssh host or ~/.ssh/config alias
+ocimg --from shot.png srv # upload a local file instead of the clipboard
+ocimg --no-clipboard srv  # only upload and print the remote path
+```
+
+Set `OCIMG_HOST=srv` to omit the argument; `OCIMG_SSH` overrides the `ssh`
+binary.
+
+Requirements: SSH access to the host, Python 3 on the local machine, and a
+clipboard tool (`wl-clipboard` or `xclip`; `pngpaste` on macOS, e.g.
+`brew install pngpaste`). The uploaded file is stored on the server with mode
+`0600`; files older than 7 days are removed automatically on the next upload.
+Use `--no-clipboard` if you do not want the local clipboard replaced by the
+path.
+
+The web and desktop clients can paste images directly — `ocimg` is only for the
+TUI workflow.
+
 ## Options
 
 | Option | Default | Description |
@@ -244,6 +288,11 @@ open network ports, and does not execute remote data.
 Read [SECURITY.md](SECURITY.md) for the full threat model, logging risks and
 hardening advice.
 
+`ocimg` sends the image over the existing SSH connection and stores it in
+`~/.cache/ocimg/` on the remote host (mode `0600`, files older than 7 days are
+pruned on the next upload). The local clipboard is then replaced with the
+remote path.
+
 ## Limitations
 
 - Only plain OSC 52 is parsed. DCS-wrapped sequences (tmux
@@ -257,6 +306,9 @@ hardening advice.
   is not supported (use WSL, or `clip.exe` from WSL).
 - `ossh` adds a PTY layer; full-screen apps are fine, but don't use it as a
   drop-in for `scp`/`rsync`.
+- `ocimg` relies on the OpenCode TUI treating a pasted path to a server-side
+  image as an attachment. Other TUIs may just insert the path as text. Only
+  PNG, JPEG, GIF and WebP are supported (20 MiB limit per file).
 
 ## Development
 
@@ -265,7 +317,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The test suite covers the streaming parser (BEL/ST, split reads, malformed
-base64, size limits), the clipboard worker and the log/stream writers.
+base64, size limits), the clipboard worker, the log/stream writers, and
+`ocimg` (MIME detection and upload through a fake `ssh`).
 
 ## License
 
@@ -290,6 +343,12 @@ MIT. See [LICENSE](LICENSE).
 
 Обёрнутая программа ничего не замечает: не нужно патчить OpenCode, ставить
 плагины или что-то менять на сервере.
+
+В комплекте есть `ocimg` — помощник для обратного направления: он загружает
+картинку из локального буфера на удалённый хост и кладёт в локальный буфер её
+путь, чтобы удалённый OpenCode TUI прикрепил изображение при вставке этого пути.
+Подробности — в разделе
+[Картинки из локального буфера](#картинки-из-локального-буфера-в-удалённый-opencode-tui).
 
 ```
 terminal  <--->  osc52-tee  <--->  ssh  <--->  удалённый TUI
@@ -346,7 +405,7 @@ cd osc52-tee
 ```
 
 `install.sh` сам создаёт каталог установки, если его нет (по умолчанию
-`~/.local/bin`), и кладёт туда `osc52-tee` и `ossh`. Другой префикс:
+`~/.local/bin`), и кладёт туда `osc52-tee`, `ossh` и `ocimg`. Другой префикс:
 
 ```sh
 PREFIX=/usr/local ./install.sh
@@ -499,6 +558,42 @@ done
 - Тост «Copied to clipboard» у OpenCode оптимистичный: он не знает, принял ли
   терминал последовательность. С обёрткой это перестаёт быть проблемой.
 
+## Картинки из локального буфера в удалённый OpenCode (TUI)
+
+OSC 52 переносит только текст. Для картинок в OpenCode TUI есть другой
+встроенный механизм: если вставить в промпт путь к файлу-изображению, который
+существует **на сервере**, TUI прочитает этот файл и прикрепит его (тот же путь
+используется при drag-and-drop). `ocimg` связывает локальный буфер с этим путём:
+
+1. читает картинку из локального буфера (Wayland `wl-paste`, X11 `xclip`, macOS
+   `pngpaste`);
+2. загружает её по SSH в `~/.cache/ocimg/` на удалённом хосте;
+3. заменяет локальный буфер на удалённый абсолютный путь.
+
+Дальше вставляете путь в промпт удалённого OpenCode штатной вставкой терминала
+(`Ctrl+Shift+V` в GNOME Terminal/Konsole/xterm, `Shift+Insert` в xterm,
+`Cmd+V` в терминалах macOS). OpenCode покажет `[Image 1]` и прикрепит картинку.
+Используйте именно вставку терминала, а не `Ctrl+V` OpenCode: последний читает
+буфер машины, где запущен TUI, то есть удалённого сервера.
+
+```sh
+ocimg srv                 # srv = ssh-хост или алиас из ~/.ssh/config
+ocimg --from shot.png srv # загрузить локальный файл вместо буфера
+ocimg --no-clipboard srv  # только загрузить и напечатать путь
+```
+
+`OCIMG_HOST=srv` избавляет от аргумента; `OCIMG_SSH` переопределяет бинарник
+`ssh`.
+
+Требования: SSH-доступ к хосту, Python 3 на локальной машине и clipboard-утилита
+(`wl-clipboard` или `xclip`; на macOS — `pngpaste`, например
+`brew install pngpaste`). Файл на сервере создаётся с правами `0600`; файлы
+старше 7 дней удаляются при следующей загрузке. `--no-clipboard` — если не
+хотите, чтобы локальный буфер заменился путём.
+
+Веб- и desktop-клиенты умеют вставлять картинки напрямую — `ocimg` нужен
+только для TUI.
+
 ## Опции
 
 | Опция | По умолчанию | Описание |
@@ -551,6 +646,9 @@ OSC 52 **на чтение** не поддерживается: обёртка �
   отключает.
 - Серверный вариант с `tail -f` хранит копии на диске **сервера**; для секретов
   лучше локальный буфер.
+- `ocimg` передаёт картинку по SSH и хранит её в `~/.cache/ocimg/` на сервере
+  (права `0600`, старые файлы удаляются через 7 дней); локальный буфер при этом
+  заменяется путём к файлу.
 - При `SIGKILL` терминал может остаться в raw mode; лечится `reset` или
   `stty sane`.
 
@@ -569,11 +667,14 @@ OSC 52 **на чтение** не поддерживается: обёртка �
   Windows не поддерживается (используйте WSL или `clip.exe` из WSL).
 - `ossh` добавляет слой PTY; полноэкранные приложения работают нормально, но
   это не замена `scp`/`rsync`.
+- `ocimg` работает только с TUI OpenCode, который понимает вставку пути к файлу
+  на сервере; другие приложения вставят путь как обычный текст. Поддерживаются
+  PNG, JPEG, GIF и WebP (лимит 20 МиБ на файл).
 
 ## Разработка
 
 ```sh
-make test    # 14 unit-тестов
+make test    # 19 unit-тестов
 make lint    # py_compile + sh -n
 ```
 

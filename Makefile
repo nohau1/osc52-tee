@@ -10,5 +10,6 @@ test:
 
 lint:
 	python3 -m py_compile bin/osc52-tee
+	python3 -m py_compile bin/ocimg
 	sh -n bin/ossh
 	sh -n install.sh

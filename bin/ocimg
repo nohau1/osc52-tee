@@ -17,6 +17,10 @@ Examples:
   ocimg srv                 # srv = ssh host or ~/.ssh/config alias
   ocimg --from shot.png srv # upload a local file instead of the clipboard
   ocimg --no-clipboard srv  # only upload and print the remote path
+  ocimg --check             # exit 0 if the clipboard contains an image
+
+`ossh` uses the same helper automatically: press Ctrl+V in the remote OpenCode
+TUI while the local clipboard contains an image.
 
 Environment: OCIMG_HOST (default host), OCIMG_SSH (ssh binary, default ssh).
 """
@@ -144,11 +148,13 @@ def remote_script(name: str) -> str:
     )
 
 
-def upload(ssh_bin: str, host: str, name: str, data: bytes) -> str:
+def upload(
+    ssh_bin: str, host: str, name: str, data: bytes, ssh_args: list[str] | None = None
+) -> str:
     script = remote_script(name)
     command = "sh -c " + shlex.quote(script)
     result = subprocess.run(
-        [ssh_bin, "-T", host, command],
+        [ssh_bin, *(ssh_args or []), "-T", host, command],
         input=data,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -181,7 +187,26 @@ def main(argv: list[str] | None = None) -> int:
         metavar="BIN",
         help="ssh binary (default: ssh)",
     )
+    parser.add_argument(
+        "--ssh-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="extra argument passed to ssh (repeatable), e.g. --ssh-arg -p --ssh-arg 2222",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="only check whether the clipboard contains a supported image (no upload)",
+    )
     args = parser.parse_args(argv)
+
+    if args.check:
+        try:
+            data = read_clipboard_image()
+        except (OSError, RuntimeError):
+            return 1
+        return 0 if data and detect_mime(data) else 1
 
     if not args.host:
         parser.error("host is required (positional argument or OCIMG_HOST)")
@@ -213,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
 
     name = f"clip-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.{MIME_EXT[mime]}"
     try:
-        remote_path = upload(args.ssh, args.host, name, data)
+        remote_path = upload(args.ssh, args.host, name, data, args.ssh_arg)
     except (OSError, RuntimeError) as exc:
         print(f"ocimg: {exc}", file=sys.stderr)
         return 1

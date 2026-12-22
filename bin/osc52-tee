@@ -34,6 +34,7 @@ import pty
 import queue
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -215,6 +216,92 @@ def copy_winsize(src: int, dst: int) -> None:
         pass
 
 
+def parse_ctrl_key(value: str) -> bytes | None:
+    """Turn ``ctrl+v``/``ctrl+]``/``none`` into the byte a terminal sends."""
+    text = (value or "").strip().lower()
+    if text in ("", "none", "off", "false", "disabled"):
+        return None
+    if text in ("ctrl+space", "ctrl+@"):
+        return b"\x00"
+    if text.startswith("ctrl+") and len(text) == 6:
+        ch = text[5]
+        if "a" <= ch <= "z":
+            return bytes([ord(ch) - ord("a") + 1])
+        special = {"[": 0x1B, "\\": 0x1C, "]": 0x1D, "^": 0x1E, "_": 0x1F}
+        if ch in special:
+            return bytes([special[ch]])
+    raise ValueError(f"unsupported key {value!r}; use ctrl+<letter>, ctrl+], ... or 'none'")
+
+
+# OpenSSH options that consume an argument (see ssh(1)).
+SSH_WITH_ARG = set("BbcDEeFIiJLlmOopQRSWw")
+# Subset forwarded to the helper connection that uploads an image.
+SSH_KEEP_WITH_ARG = set("BbcEeFIiJlmopQw")
+SSH_KEEP_FLAG = set("46Cq")
+
+
+def parse_ssh_command(command: list[str]) -> tuple[str, list[str], str] | None:
+    """Extract (ssh binary, connection args, destination) from an ssh command."""
+    if not command or os.path.basename(command[0]) not in ("ssh", "ssh.exe"):
+        return None
+
+    ssh_bin = command[0]
+    args = command[1:]
+    keep: list[str] = []
+    host = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            if index + 1 < len(args):
+                host = args[index + 1]
+            break
+        if not arg.startswith("-") or arg == "-":
+            host = arg
+            break
+
+        if len(arg) >= 2 and arg[1] in SSH_WITH_ARG:
+            option = arg[1]
+            if len(arg) > 2:
+                value = arg[2:]
+                consumed_next = False
+            else:
+                if index + 1 >= len(args):
+                    break
+                value = args[index + 1]
+                consumed_next = True
+
+            if option in SSH_KEEP_WITH_ARG:
+                skip = False
+                if option == "o":
+                    key = value.split("=", 1)[0].strip().lower()
+                    skip = key in ("remotecommand", "requesttty", "sessiontype")
+                if not skip:
+                    keep.append(arg if not consumed_next else "-" + option)
+                    if consumed_next:
+                        keep.append(value)
+            index += 2 if consumed_next else 1
+            continue
+
+        for ch in arg[1:]:
+            if ch in SSH_KEEP_FLAG:
+                keep.append("-" + ch)
+        index += 1
+
+    if not host:
+        return None
+    return ssh_bin, keep, host
+
+
+def find_ocimg(explicit: str = "") -> str | None:
+    if explicit:
+        return explicit
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocimg")
+    if os.access(sibling, os.X_OK):
+        return sibling
+    return shutil.which("ocimg")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="osc52-tee",
@@ -255,6 +342,23 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="skip copies larger than N bytes after decoding (default: %(default)s)",
     )
+    parser.add_argument(
+        "--image-paste",
+        action="store_true",
+        help="intercept --image-key: upload the local clipboard image over ssh and paste its remote path",
+    )
+    parser.add_argument(
+        "--image-key",
+        default=env_value("OSSH_IMAGE_KEY", default="ctrl+v"),
+        metavar="KEY",
+        help="key that triggers image paste (default: ctrl+v; 'none' disables)",
+    )
+    parser.add_argument(
+        "--ocimg",
+        default="",
+        metavar="BIN",
+        help="path to ocimg (default: next to osc52-tee or in PATH)",
+    )
     parser.add_argument("cmd", nargs=argparse.REMAINDER, metavar="command", help="command to run")
     return parser
 
@@ -273,6 +377,27 @@ def main(argv: list[str] | None = None) -> int:
         copy_argv = shlex.split(args.copy_command) if args.copy_command else []
     except ValueError as exc:
         parser.error(f"invalid --copy-command: {exc}")
+
+    image_key: bytes | None = None
+    ssh_info: tuple[str, list[str], str] | None = None
+    ocimg_path: str | None = None
+    if args.image_paste:
+        try:
+            image_key = parse_ctrl_key(args.image_key)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if image_key is not None:
+            ssh_info = parse_ssh_command(command)
+            if ssh_info is None:
+                # Not an ssh invocation with a destination (e.g. `ssh -V`);
+                # image paste stays disabled.
+                image_key = None
+            else:
+                ocimg_path = find_ocimg(args.ocimg)
+                if ocimg_path is None:
+                    parser.error(
+                        "ocimg not found; install it (same directory as osc52-tee) or pass --ocimg"
+                    )
 
     log_path = "" if args.no_log else os.path.abspath(os.path.expanduser(args.log))
     stream_path = "" if args.no_stream else os.path.abspath(os.path.expanduser(args.stream))
@@ -318,6 +443,61 @@ def main(argv: list[str] | None = None) -> int:
         tty.setraw(stdin_fd)
     copy_winsize(stdin_fd, master)
 
+    master_lock = threading.Lock()
+    upload_lock = threading.Lock()
+
+    def clipboard_has_image() -> bool:
+        if not ocimg_path:
+            return False
+        try:
+            result = subprocess.run(
+                [ocimg_path, "--check"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            return False
+        return result.returncode == 0
+
+    def inject_image_path() -> None:
+        if not ocimg_path or ssh_info is None:
+            return
+        if not upload_lock.acquire(blocking=False):
+            return
+        try:
+            ssh_bin, ssh_args, host = ssh_info
+            cmd = [
+                ocimg_path,
+                "--no-clipboard",
+                "--ssh",
+                ssh_bin,
+                "--ssh-arg=-o",
+                "--ssh-arg=BatchMode=yes",
+            ]
+            cmd.extend(f"--ssh-arg={arg}" for arg in ssh_args)
+            cmd.append(host)
+            result = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                return
+            lines = result.stdout.decode("utf-8", "replace").strip().splitlines()
+            if not lines:
+                return
+            payload = b"\x1b[200~" + lines[-1].encode("utf-8") + b"\x1b[201~"
+            with master_lock:
+                os.write(master, payload)
+        except Exception:
+            pass
+        finally:
+            upload_lock.release()
+
     osc = Osc52Parser(max_bytes=args.max_bytes)
     watch_stdin = True
     try:
@@ -358,8 +538,15 @@ def main(argv: list[str] | None = None) -> int:
                 if not data:
                     watch_stdin = False
                     continue
+                if image_key and ocimg_path and image_key in data:
+                    if clipboard_has_image():
+                        data = data.replace(image_key, b"", 1)
+                        threading.Thread(target=inject_image_path, daemon=True).start()
+                        if not data:
+                            continue
                 try:
-                    os.write(master, data)
+                    with master_lock:
+                        os.write(master, data)
                 except OSError:
                     break
     finally:

@@ -31,7 +31,19 @@ WEBP = b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 8
 def write_fake_ssh(directory: str) -> str:
     path = os.path.join(directory, "fake-ssh")
     with open(path, "w") as handle:
-        handle.write("#!/bin/sh\n# fake ssh: -T host command\nshift 2\nexec sh -c \"$1\"\n")
+        handle.write(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "log = os.environ.get('FAKE_SSH_LOG')\n"
+            "if log:\n"
+            "    with open(log, 'a') as f:\n"
+            "        f.write(' '.join(args) + '\\n')\n"
+            "for i, a in enumerate(args):\n"
+            "    if a.startswith('sh -c '):\n"
+            "        os.execvp('sh', ['sh', '-c', a])\n"
+            "sys.exit(2)\n"
+        )
     os.chmod(path, 0o755)
     return path
 
@@ -96,6 +108,51 @@ class UploadTests(unittest.TestCase):
             self.assertTrue(remote_path.startswith(os.path.join(tmp, ".cache/ocimg/")))
             with open(remote_path, "rb") as handle:
                 self.assertEqual(handle.read(), PNG)
+
+    def test_cli_passes_ssh_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = write_fake_ssh(tmp)
+            source = os.path.join(tmp, "shot.png")
+            with open(source, "wb") as handle:
+                handle.write(PNG)
+            log = os.path.join(tmp, "argv.log")
+            env = {**os.environ, "HOME": tmp, "FAKE_SSH_LOG": log}
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(BIN),
+                    "--from",
+                    source,
+                    "--no-clipboard",
+                    "--ssh",
+                    fake,
+                    "--ssh-arg=-p",
+                    "--ssh-arg=2222",
+                    "host",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(log) as handle:
+                logged = handle.read()
+            self.assertIn("-p 2222", logged)
+            self.assertIn("-T host", logged)
+
+    def test_check_without_clipboard(self) -> None:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("DISPLAY", "WAYLAND_DISPLAY")
+        }
+        result = subprocess.run(
+            [sys.executable, str(BIN), "--check"],
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
 
     def test_cli_rejects_non_image(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

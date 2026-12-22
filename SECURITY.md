@@ -68,12 +68,17 @@ Clear the logs when you no longer need them:
 
 ## Images (`ocimg`)
 
-`ocimg` sends an image from the local clipboard to the remote host over the SSH
-connection and stores it under `~/.cache/ocimg/` with mode `0600`. Files older
-than 7 days are removed on the next upload. The remote host (including its
-administrators) can read the uploaded image, just like any other file you copy
-there. The local clipboard is replaced with the remote path; the image itself
-is not written to the local disk by `ocimg`.
+`ocimg` sends an image from the local clipboard to the remote host over a
+short-lived second SSH connection and stores it under `~/.cache/ocimg/` with
+mode `0600`. Files older than 7 days are removed on the next upload. The remote
+host (including its administrators) can read the uploaded image, just like any
+other file you copy there. The local clipboard is replaced with the remote
+path; the image itself is not written to the local disk by `ocimg`.
+
+Inside `ossh`, pressing the configured image key (`Ctrl+V` by default) while
+the local clipboard contains an image uploads it immediately, without asking
+for confirmation. Set `OSSH_IMAGE_KEY=none` to disable this behaviour. The
+helper connection uses `BatchMode=yes`, so it never prompts for a password.
 
 ## Command execution
 

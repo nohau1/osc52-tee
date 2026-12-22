@@ -10,6 +10,11 @@
 #
 # The clipboard tool is auto-detected. Override it with OSSH_CLIP_CMD:
 #   OSSH_CLIP_CMD='xclip -selection clipboard -i' ossh host
+#
+# Images: copy an image locally and press Ctrl+V in the remote OpenCode TUI.
+# ossh uploads it and pastes the remote path, so OpenCode attaches the image.
+# Change the key with OSSH_IMAGE_KEY (e.g. 'ctrl+]'), or set it to 'none'
+# to disable image paste.
 
 set -eu
 
@@ -38,4 +43,5 @@ if ! command -v osc52-tee >/dev/null 2>&1; then
     exit 1
 fi
 
-exec osc52-tee --copy-command "$clip" --no-log --no-stream -- ssh "$@"
+exec osc52-tee --copy-command "$clip" --no-log --no-stream \
+    --image-paste --image-key "${OSSH_IMAGE_KEY:-ctrl+v}" -- ssh "$@"

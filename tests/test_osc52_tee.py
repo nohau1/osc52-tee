@@ -5,9 +5,14 @@ import importlib.machinery
 import importlib.util
 import os
 import pathlib
+import shlex
+import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -117,6 +122,133 @@ class LogTests(unittest.TestCase):
             with open(stream_path, "rb") as handle:
                 line = handle.read().strip()
             self.assertEqual(base64.b64decode(line), b"hello\nworld")
+
+
+class KeyTests(unittest.TestCase):
+    def test_ctrl_keys(self) -> None:
+        self.assertEqual(mod.parse_ctrl_key("ctrl+v"), b"\x16")
+        self.assertEqual(mod.parse_ctrl_key("Ctrl+]"), b"\x1d")
+        self.assertEqual(mod.parse_ctrl_key("ctrl+space"), b"\x00")
+        self.assertEqual(mod.parse_ctrl_key("ctrl+@"), b"\x00")
+        self.assertIsNone(mod.parse_ctrl_key("none"))
+        self.assertIsNone(mod.parse_ctrl_key(""))
+        with self.assertRaises(ValueError):
+            mod.parse_ctrl_key("f12")
+
+
+class SshCommandTests(unittest.TestCase):
+    def test_plain(self) -> None:
+        self.assertEqual(mod.parse_ssh_command(["ssh", "srv"]), ("ssh", [], "srv"))
+
+    def test_options(self) -> None:
+        parsed = mod.parse_ssh_command(
+            ["ssh", "-p", "2222", "-i", "key", "-L", "8080:localhost:8080", "-t", "user@srv"]
+        )
+        self.assertEqual(parsed, ("ssh", ["-p", "2222", "-i", "key"], "user@srv"))
+
+    def test_attached_option(self) -> None:
+        self.assertEqual(mod.parse_ssh_command(["ssh", "-p2222", "srv"]), ("ssh", ["-p2222"], "srv"))
+
+    def test_filtered_options(self) -> None:
+        parsed = mod.parse_ssh_command(
+            ["ssh", "-o", "RemoteCommand=foo", "-o", "ServerAliveInterval=30", "-4", "srv"]
+        )
+        self.assertEqual(parsed, ("ssh", ["-o", "ServerAliveInterval=30", "-4"], "srv"))
+
+    def test_double_dash(self) -> None:
+        self.assertEqual(mod.parse_ssh_command(["ssh", "--", "srv"]), ("ssh", [], "srv"))
+
+    def test_not_ssh(self) -> None:
+        self.assertIsNone(mod.parse_ssh_command(["scp", "srv"]))
+        self.assertIsNone(mod.parse_ssh_command(["ssh"]))
+        self.assertIsNone(mod.parse_ssh_command(["ssh", "-p", "2222"]))
+
+
+@unittest.skipUnless(shutil.which("script"), "script(1) is required")
+class ImagePasteIntegrationTests(unittest.TestCase):
+    def _run(self, check_rc: int) -> bytes:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ssh = os.path.join(tmp, "ssh")
+            with open(fake_ssh, "w") as handle:
+                handle.write(
+                    "#!/usr/bin/env python3\n"
+                    "import os, tty\n"
+                    "tty.setraw(0)\n"
+                    "path = os.environ['FAKE_SSH_IN']\n"
+                    "with open(path, 'ab') as f:\n"
+                    "    while True:\n"
+                    "        data = os.read(0, 4096)\n"
+                    "        if not data:\n"
+                    "            break\n"
+                    "        f.write(data)\n"
+                    "        f.flush()\n"
+                )
+            os.chmod(fake_ssh, 0o755)
+
+            fake_ocimg = os.path.join(tmp, "ocimg")
+            with open(fake_ocimg, "w") as handle:
+                handle.write(
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    f"if '--check' in sys.argv:\n    sys.exit({check_rc})\n"
+                    "print('/remote/path.png')\n"
+                )
+            os.chmod(fake_ocimg, 0o755)
+
+            log = os.path.join(tmp, "ssh-input.bin")
+            env = {**os.environ, "FAKE_SSH_IN": log}
+            cmd = (
+                "stty rows 40 cols 120; "
+                f"python3 {shlex.quote(str(BIN))} --no-log --no-stream --image-paste "
+                f"--image-key ctrl+v --ocimg {shlex.quote(fake_ocimg)} -- "
+                f"{shlex.quote(fake_ssh)} srv"
+            )
+            proc = subprocess.Popen(
+                ["script", "-qec", cmd, "/dev/null"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+            assert proc.stdin is not None
+            time.sleep(0.5)
+            proc.stdin.write(b"\x16")
+            proc.stdin.flush()
+
+            expected = (
+                b"\x1b[200~/remote/path.png\x1b[201~" if check_rc == 0 else b"\x16"
+            )
+            deadline = time.time() + 5
+            data = b""
+            try:
+                while time.time() < deadline:
+                    if os.path.exists(log):
+                        with open(log, "rb") as handle:
+                            data = handle.read()
+                        if expected in data:
+                            break
+                    time.sleep(0.05)
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                proc.wait(timeout=5)
+            return data
+
+    def test_ctrl_v_injects_remote_path(self) -> None:
+        data = self._run(check_rc=0)
+        self.assertIn(b"\x1b[200~/remote/path.png\x1b[201~", data)
+
+    def test_ctrl_v_forwarded_without_image(self) -> None:
+        data = self._run(check_rc=1)
+        self.assertIn(b"\x16", data)
+        self.assertNotIn(b"/remote/path.png", data)
 
 
 if __name__ == "__main__":

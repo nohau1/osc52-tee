@@ -136,6 +136,15 @@ Host srv
 ossh srv
 ```
 
+Images: with the local clipboard holding an image, press `Ctrl+V` inside the
+remote OpenCode TUI. `ossh` uploads the image over SSH and synthesises a
+bracketed paste with the remote path, so OpenCode attaches it. Set
+`OSSH_IMAGE_KEY=ctrl+]` (or another `ctrl+<key>`) to change the trigger, or
+`OSSH_IMAGE_KEY=none` to disable image paste. The upload uses a short-lived
+second SSH connection with `BatchMode=yes`; use an SSH key or `ControlMaster`
+so it does not need a password. If your terminal intercepts `Ctrl+V` as its own
+paste shortcut, choose a different `OSSH_IMAGE_KEY`.
+
 > Do not use `ossh` for `scp`/`rsync`; use plain `ssh`/`scp` there.
 
 ### Manual
@@ -219,6 +228,10 @@ drag-and-drop uses). `ocimg` bridges the local clipboard to that path:
 2. uploads it over SSH to `~/.cache/ocimg/` on the remote host;
 3. replaces the local clipboard with the remote absolute path.
 
+`ossh` already runs this automatically when you press `Ctrl+V` with an image
+in the clipboard (see above). The standalone `ocimg` command is for manual use,
+for sessions started with plain `ssh`, and for scripting.
+
 Then paste the path into the remote OpenCode prompt using the terminal's own
 paste key (`Ctrl+Shift+V` in GNOME Terminal/Konsole/xterm, `Shift+Insert` in
 xterm, `Cmd+V` in macOS terminals). OpenCode shows `[Image 1]` and attaches the
@@ -288,10 +301,12 @@ open network ports, and does not execute remote data.
 Read [SECURITY.md](SECURITY.md) for the full threat model, logging risks and
 hardening advice.
 
-`ocimg` sends the image over the existing SSH connection and stores it in
-`~/.cache/ocimg/` on the remote host (mode `0600`, files older than 7 days are
-pruned on the next upload). The local clipboard is then replaced with the
-remote path.
+`ocimg` sends the image over SSH (a short-lived second connection) and stores
+it in `~/.cache/ocimg/` on the remote host (mode `0600`, files older than 7
+days are pruned on the next upload). The local clipboard is then replaced with
+the remote path. `ossh` triggers this automatically when the configured key
+(`Ctrl+V` by default) is pressed while the local clipboard contains an image —
+no confirmation is asked. Set `OSSH_IMAGE_KEY=none` to disable it.
 
 ## Limitations
 
@@ -318,7 +333,8 @@ python3 -m unittest discover -s tests -v
 
 The test suite covers the streaming parser (BEL/ST, split reads, malformed
 base64, size limits), the clipboard worker, the log/stream writers, and
-`ocimg` (MIME detection and upload through a fake `ssh`).
+`ocimg` (MIME detection, upload through a fake `ssh`, SSH argument parsing and
+the `Ctrl+V` image-paste hotkey).
 
 ## License
 
@@ -487,6 +503,15 @@ Host srv
 ossh srv
 ```
 
+Картинки: если в локальном буфере лежит изображение, нажмите `Ctrl+V` в
+удалённом OpenCode TUI. `ossh` загрузит картинку по SSH и синтезирует
+bracketed paste с удалённым путём, так что OpenCode прикрепит её. Другой ключ:
+`OSSH_IMAGE_KEY=ctrl+]` (или другой `ctrl+<буква>`); отключить —
+`OSSH_IMAGE_KEY=none`. Загрузка идёт через короткое второе SSH-соединение с
+`BatchMode=yes`, поэтому нужен SSH-ключ или `ControlMaster`, иначе пароль
+спросить не получится. Если ваш терминал сам перехватывает `Ctrl+V` как вставку,
+выберите другой `OSSH_IMAGE_KEY`.
+
 > Не используйте `ossh` для `scp`/`rsync` — для них нужен обычный `ssh`/`scp`.
 
 ## Ручной запуск
@@ -570,6 +595,10 @@ OSC 52 переносит только текст. Для картинок в Op
 2. загружает её по SSH в `~/.cache/ocimg/` на удалённом хосте;
 3. заменяет локальный буфер на удалённый абсолютный путь.
 
+`ossh` уже делает это автоматически при `Ctrl+V`, если в буфере картинка (см.
+выше). Отдельная команда `ocimg` нужна для ручного запуска, для сессий через
+обычный `ssh` и для скриптов.
+
 Дальше вставляете путь в промпт удалённого OpenCode штатной вставкой терминала
 (`Ctrl+Shift+V` в GNOME Terminal/Konsole/xterm, `Shift+Insert` в xterm,
 `Cmd+V` в терминалах macOS). OpenCode покажет `[Image 1]` и прикрепит картинку.
@@ -646,9 +675,11 @@ OSC 52 **на чтение** не поддерживается: обёртка �
   отключает.
 - Серверный вариант с `tail -f` хранит копии на диске **сервера**; для секретов
   лучше локальный буфер.
-- `ocimg` передаёт картинку по SSH и хранит её в `~/.cache/ocimg/` на сервере
-  (права `0600`, старые файлы удаляются через 7 дней); локальный буфер при этом
-  заменяется путём к файлу.
+- `ocimg` передаёт картинку по SSH (отдельным коротким соединением) и хранит её
+  в `~/.cache/ocimg/` на сервере (права `0600`, старые файлы удаляются через
+  7 дней); локальный буфер при этом заменяется путём к файлу. `ossh` запускает
+  это автоматически по нажатию `Ctrl+V`, если в буфере картинка, без
+  подтверждения; отключается через `OSSH_IMAGE_KEY=none`.
 - При `SIGKILL` терминал может остаться в raw mode; лечится `reset` или
   `stty sane`.
 
@@ -674,7 +705,7 @@ OSC 52 **на чтение** не поддерживается: обёртка �
 ## Разработка
 
 ```sh
-make test    # 19 unit-тестов
+make test    # 30 unit-тестов
 make lint    # py_compile + sh -n
 ```
 
